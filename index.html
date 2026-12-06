@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Turgor Fields — satellite crop monitoring MVP</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <aside id="sidebar">
+    <header class="brand">
+      <div class="logo">T</div>
+      <div>
+        <h1>Turgor Fields</h1>
+        <p class="sub">Satellite crop monitoring · MVP</p>
+      </div>
+    </header>
+
+    <!-- Field list -->
+    <section id="view-list">
+      <div class="actions">
+        <button id="btn-draw" class="primary">+ Draw field</button>
+        <label class="btn secondary">Upload GeoJSON<input id="file-geojson" type="file" accept=".geojson,.json" hidden /></label>
+        <button id="btn-demo" class="ghost">Load demo field</button>
+      </div>
+      <p class="hint" id="draw-hint" hidden>Click on the map to outline your field; click the first point to close it.</p>
+      <ul id="field-list"></ul>
+      <p class="empty" id="empty-list">No fields yet. Draw one on the map, upload a GeoJSON boundary, or load the demo field.</p>
+    </section>
+
+    <!-- New field form -->
+    <section id="view-new" hidden>
+      <h2>New field</h2>
+      <form id="form-new">
+        <label>Name <input name="name" required placeholder="e.g. Talhão 3" /></label>
+        <label>Crop
+          <select name="crop">
+            <option value="soybean">Soybean</option>
+            <option value="corn">Corn (maize)</option>
+            <option value="other">Other</option>
+          </select>
+        </label>
+        <label>Planting date <input name="planting" type="date" required /></label>
+        <p class="hint" id="new-area"></p>
+        <div class="row">
+          <button type="submit" class="primary">Save field</button>
+          <button type="button" id="btn-cancel-new" class="ghost">Cancel</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Field detail -->
+    <section id="view-field" hidden>
+      <button id="btn-back" class="link">← All fields</button>
+      <div class="field-head">
+        <h2 id="f-name"></h2>
+        <p class="sub" id="f-meta"></p>
+      </div>
+      <nav class="tabs">
+        <button data-tab="overview" class="active">Overview</button>
+        <button data-tab="satellite">Satellite</button>
+        <button data-tab="weather">Weather</button>
+        <button data-tab="nitrogen">Nitrogen</button>
+      </nav>
+      <div id="status" class="status"></div>
+
+      <div class="tab" id="tab-overview">
+        <div class="score-card" id="score-card"></div>
+        <div class="kpis" id="kpis"></div>
+        <h3>Vegetation & moisture through the season</h3>
+        <canvas id="chart-ts" height="210"></canvas>
+        <p class="hint">Field means from cloud-free Sentinel‑2 scenes (10–20 m). NDVI = vigor, NDRE = canopy chlorophyll / N, NDMI = canopy water.</p>
+      </div>
+
+      <div class="tab" id="tab-satellite" hidden>
+        <label>Image date <select id="sel-scene"></select></label>
+        <div class="seg" id="seg-layer">
+          <button data-layer="NDVI" class="active">NDVI</button>
+          <button data-layer="NDRE">NDRE</button>
+          <button data-layer="NDMI">NDMI</button>
+          <button data-layer="RGB">True color</button>
+        </div>
+        <div class="legend" id="legend"></div>
+        <h3>Distribution inside the field</h3>
+        <canvas id="chart-hist" height="150"></canvas>
+        <p class="hint" id="zones-text"></p>
+        <label class="inline"><input type="checkbox" id="chk-cloudy" /> Show scenes with clouds over the field</label>
+      </div>
+
+      <div class="tab" id="tab-weather" hidden>
+        <div class="kpis" id="wx-kpis"></div>
+        <canvas id="chart-wx" height="220"></canvas>
+        <p class="hint">Open‑Meteo (ERA5 reanalysis + forecast). Bars: rain; line: max temperature; dashed: 35 °C heat threshold.</p>
+      </div>
+
+      <div class="tab" id="tab-nitrogen" hidden>
+        <div id="n-result"></div>
+        <details>
+          <summary>Soil tests & N applied (improves the model)</summary>
+          <form id="form-soil" class="grid2">
+            <label>Pre‑plant NO₃ 0–30 cm (ppm)<input name="no3_0_1ft_ppnt_ppm" type="number" step="any" /></label>
+            <label>Pre‑plant NO₃ 30–60 cm (ppm)<input name="no3_1_2ft_ppnt_ppm" type="number" step="any" /></label>
+            <label>Pre‑plant NO₃ 60–90 cm (ppm)<input name="no3_2_3ft_ppnt_ppm" type="number" step="any" /></label>
+            <label>Pre‑plant NH₄ 0–30 cm (ppm)<input name="nh4_0_1ft_ppnt_ppm" type="number" step="any" /></label>
+            <label>PSNT NO₃ 0–30 cm (ppm)<input name="no3_0_1ft_psnt_ppm" type="number" step="any" /></label>
+            <label>PSNT NO₃ 30–60 cm (ppm)<input name="no3_1_2ft_psnt_ppm" type="number" step="any" /></label>
+            <label>PSNT NH₄ 0–30 cm (ppm)<input name="nh4_0_1ft_psnt_ppm" type="number" step="any" /></label>
+            <label>N at planting (kg/ha)<input name="plant_n_kgha" type="number" step="any" /></label>
+            <label>Side‑dress N (kg/ha)<input name="side_n_kgha" type="number" step="any" /></label>
+            <button type="submit" class="primary">Save & re‑score</button>
+          </form>
+        </details>
+        <p class="hint">Model: <a href="https://github.com/Ciampitti-Lab/HackIL" target="_blank" rel="noopener">N Scout (Ciampitti Lab, HackIL 2026)</a> — logistic regression trained on 2016 US Midwest corn N‑rate trials (PRNT). Ground truth: Nitrogen Nutrition Index &lt; 1.</p>
+      </div>
+
+      <div class="danger-zone">
+        <button id="btn-export" class="ghost">Export GeoJSON</button>
+        <button id="btn-delete" class="ghost danger">Delete field</button>
+      </div>
+    </section>
+
+    <footer>
+      Imagery: Copernicus Sentinel‑2 via Microsoft Planetary Computer · Weather: Open‑Meteo · Basemap: Esri
+    </footer>
+  </aside>
+
+  <main id="map"></main>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
