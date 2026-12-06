@@ -7,6 +7,11 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
   <link rel="stylesheet" href="css/style.css" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <meta name="theme-color" content="#2f7d4a" />
+  <link rel="icon" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
 </head>
 <body>
   <aside id="sidebar">
@@ -16,7 +21,9 @@
         <h1>Turgor Fields</h1>
         <p class="sub">Satellite crop monitoring · MVP</p>
       </div>
+      <button id="btn-install" class="secondary small" hidden>Install app</button>
     </header>
+    <div id="offline-banner" class="warn" hidden>You are offline. Fields and scouting notes still work; new satellite images and weather load when you reconnect.</div>
 
     <!-- Field list -->
     <section id="view-list">
@@ -63,7 +70,9 @@
         <button data-tab="satellite">Satellite</button>
         <button data-tab="weather">Weather</button>
         <button data-tab="nitrogen">Nitrogen</button>
+        <button data-tab="scout">Scout</button>
       </nav>
+      <div id="alerts"></div>
       <div id="status" class="status"></div>
 
       <div class="tab" id="tab-overview">
@@ -97,7 +106,16 @@
 
       <div class="tab" id="tab-nitrogen" hidden>
         <div id="n-result"></div>
-        <details>
+        <details id="soy-sample" hidden>
+          <summary>Plant sample (most reliable): biomass & tissue N</summary>
+          <form id="form-sample" class="grid2">
+            <label>Shoot dry biomass (Mg/ha)<input name="biomass" type="number" step="any" min="0" /></label>
+            <label>Shoot N concentration (%)<input name="nPct" type="number" step="any" min="0" /></label>
+            <button type="submit" class="primary">Save & re‑assess</button>
+          </form>
+          <p class="hint">NNI = %N ÷ critical %N, with soybean critical curve %Nc = 5.0·W<sup>−0.38</sup> (non‑nodulating genotypes). NNI &lt; 1 = N‑limited.</p>
+        </details>
+        <details id="corn-soil">
           <summary>Soil tests & N applied (improves the model)</summary>
           <form id="form-soil" class="grid2">
             <label>Pre‑plant NO₃ 0–30 cm (ppm)<input name="no3_0_1ft_ppnt_ppm" type="number" step="any" /></label>
@@ -112,7 +130,52 @@
             <button type="submit" class="primary">Save & re‑score</button>
           </form>
         </details>
-        <p class="hint">Model: <a href="https://github.com/Ciampitti-Lab/HackIL" target="_blank" rel="noopener">N Scout (Ciampitti Lab, HackIL 2026)</a> — logistic regression trained on 2016 US Midwest corn N‑rate trials (PRNT). Ground truth: Nitrogen Nutrition Index &lt; 1.</p>
+        <p class="hint" id="n-credit"></p>
+      </div>
+
+      <div class="tab" id="tab-scout" hidden>
+        <div class="actions">
+          <button id="btn-note-gps" class="primary">+ Note at my location</button>
+          <button id="btn-note-map" class="secondary">+ Note on map</button>
+        </div>
+        <p class="hint" id="note-hint" hidden>Tap the map where the problem is.</p>
+        <form id="form-note" class="note-form" hidden>
+          <p class="hint" id="note-pos"></p>
+          <label>Category <select name="category"></select></label>
+          <label>Severity
+            <select name="severity"><option value="1">1 · minor</option><option value="2" selected>2 · moderate</option><option value="3">3 · severe</option></select>
+          </label>
+          <label>Note <textarea name="text" rows="3" placeholder="What you see, plant stage, how big the patch is…"></textarea></label>
+          <label>Photo <input name="photo" type="file" accept="image/*" capture="environment" /></label>
+          <img id="note-preview" alt="" hidden />
+          <fieldset id="nodule-box">
+            <legend>Nodule check (soybean)</legend>
+            <div class="grid2">
+              <label>Plants dug<input name="plants" type="number" min="0" step="1" /></label>
+              <label>Nodules per plant (avg)<input name="perPlant" type="number" min="0" step="any" /></label>
+              <label>% pink/red inside<input name="pinkPct" type="number" min="0" max="100" step="any" /></label>
+              <label>Waterlogged spot?<select name="waterlogged"><option value="">—</option><option value="no">No</option><option value="yes">Yes</option></select></label>
+            </div>
+            <p class="hint">Dig gently, wash roots, count nodules on the taproot and cut 10 open: pink/red = fixing; white, green or brown = not fixing.</p>
+          </fieldset>
+          <fieldset>
+            <legend>Plant sample (optional, for NNI and model training)</legend>
+            <div class="grid2">
+              <label>Shoot dry biomass (Mg/ha)<input name="biomass" type="number" min="0" step="any" /></label>
+              <label>Shoot N (%)<input name="nPct" type="number" min="0" step="any" /></label>
+            </div>
+          </fieldset>
+          <div class="row">
+            <button type="submit" class="primary">Save note</button>
+            <button type="button" id="btn-note-cancel" class="ghost">Cancel</button>
+          </div>
+        </form>
+        <ul id="note-list"></ul>
+        <p class="empty" id="note-empty">No scouting notes yet. Walk to a problem spot and add a note — it works without signal and syncs to this device.</p>
+        <div class="actions">
+          <button id="btn-notes-geojson" class="ghost">Export notes (GeoJSON)</button>
+          <button id="btn-notes-csv" class="ghost">Export samples for model training (CSV)</button>
+        </div>
       </div>
 
       <div class="danger-zone">

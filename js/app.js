@@ -2,6 +2,9 @@ import { searchScenes, allSceneStats, fieldImage, LAYERS } from './satellite.js'
 import { getWeather, summarize, addDays, iso } from './weather.js';
 import { stressScore } from './stress.js';
 import { assessNitrogen, STAGE_OFFSETS } from './nitrogen.js';
+import { assessSoybean, ACTIONS } from './soybean.js';
+import { loadSoyModel, scoreSoy } from './soymodel.js';
+import { CATEGORIES, saveNote, deleteNote, notesFor, deleteNotesFor, compressPhoto, currentPosition, noduleReading, notesToGeoJSON, notesToTrainingCSV } from './scout.js';
 
 // ---------- storage (browser only; wrapped because storage can be unavailable) ----------
 const store = {
@@ -58,6 +61,7 @@ L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/
 L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }).addTo(map);
 const fieldLayer = L.featureGroup().addTo(map);
 let overlay = null;
+let pickMode = false;
 let pendingGeom = null;
 let drawer = null;
 
@@ -68,7 +72,7 @@ function drawFields(activeId) {
     const lyr = L.geoJSON(f.geometry, {
       style: { color: active ? '#ffffff' : '#ffd166', weight: active ? 3 : 2, fillOpacity: active ? 0 : 0.12 },
     }).bindTooltip(esc(f.name), { sticky: true });
-    lyr.on('click', () => openField(f.id));
+    lyr.on('click', () => { if (pickMode || current?.field.id === f.id) return; openField(f.id); });
     fieldLayer.addLayer(lyr);
   }
 }
@@ -127,7 +131,7 @@ function renderList() {
   $('#empty-list').hidden = fields.length > 0;
   $('#field-list').innerHTML = fields.map((f) => `
     <li data-id="${f.id}">${thumb(f.geometry)}
-      <div><strong>${esc(f.name)}</strong>
+      <div><strong>${esc(f.name)}</strong>${f.alerts?.length ? `<span class="badge">${f.alerts.length} alert${f.alerts.length > 1 ? 's' : ''}</span>` : ''}
       <div class="meta">${esc(cropName(f.crop))} · ${fmt(f.areaHa, 1)} ha · planted ${esc(f.planting)}</div></div>
     </li>`).join('');
   $$('#field-list li').forEach((li) => (li.onclick = () => openField(li.dataset.id)));
@@ -177,6 +181,9 @@ async function openField(id) {
   $('#f-name').textContent = field.name;
   $('#f-meta').textContent = `${cropName(field.crop)} · ${fmt(field.areaHa, 1)} ha · planted ${field.planting}`;
   selectTab('overview');
+  renderAlerts(field.alerts || []);
+  closeNoteForm();
+  renderScout();
   ['score-card', 'kpis', 'wx-kpis', 'n-result', 'zones-text', 'legend'].forEach((x) => ($('#' + x).innerHTML = ''));
   $('#sel-scene').innerHTML = '';
   Object.values(charts).forEach((c) => c.destroy());
@@ -190,17 +197,27 @@ async function openField(id) {
   const [lat, lon] = center(field.geometry);
   try {
     setStatus('Loading weather and searching Sentinel‑2 scenes…', { busy: true });
-    const [scenes, wx] = await Promise.all([
-      searchScenes(field.geometry, start, end),
-      getWeather(lat, lon, start).catch((e) => { console.warn('weather', e); return []; }),
-    ]);
+    const cacheKey = `tf_stats_v2_${id}`;
+    const cache = store.get(cacheKey, {});
+    const wxKey = `tf_wx_${id}`;
+    let scenes, wx, offline = false;
+    try {
+      [scenes, wx] = await Promise.all([
+        searchScenes(field.geometry, start, end),
+        getWeather(lat, lon, start).catch((e) => { console.warn('weather', e); return store.get(wxKey, []); }),
+      ]);
+      if (wx.length) store.set(wxKey, wx);
+    } catch (e) {
+      // Offline (or service down): fall back to what this device saved last time.
+      offline = true;
+      scenes = Object.values(cache).sort((a, b) => a.date.localeCompare(b.date));
+      wx = store.get(wxKey, []);
+      if (!scenes.length) throw e;
+    }
     if (current?.field.id !== id) return;
     current.wx = wx;
     renderWeather();
-    // reuse cached per-scene stats
-    const cacheKey = `tf_stats_${id}`;
-    const cache = store.get(cacheKey, {});
-    const todo = scenes.filter((s) => !cache[s.id]);
+    const todo = offline ? [] : scenes.filter((s) => !cache[s.id]);
     if (todo.length) {
       const res = await allSceneStats(todo, field.geometry, (d, n) => setStatus(`Analysing ${n} satellite scenes over your field… ${d}/${n}`, { busy: true }));
       for (const r of res) if (!r.error) cache[r.id] = r;
@@ -209,10 +226,11 @@ async function openField(id) {
     if (current?.field.id !== id) return;
     current.scenes = scenes.map((s) => cache[s.id] || { ...s, clear: false });
     const nClear = current.scenes.filter((s) => s.clear).length;
-    setStatus(`${scenes.length} Sentinel‑2 scenes since ${start} · ${nClear} cloud‑free over the field`);
+    setStatus(offline ? `Offline — showing ${scenes.length} saved scenes (${nClear} cloud‑free)` : `${scenes.length} Sentinel‑2 scenes since ${start} · ${nClear} cloud‑free over the field`);
     renderOverview();
     renderSceneSelect();
-    renderNitrogen();
+    await renderNitrogen();
+    computeAlerts();
   } catch (e) {
     console.error(e);
     setStatus('Could not load satellite data: ' + e.message, { err: true });
@@ -225,7 +243,7 @@ function selectTab(name) {
   if (name === 'satellite' && current?.scenes.length) showSceneLayer();
 }
 $$('.tabs button').forEach((b) => (b.onclick = () => selectTab(b.dataset.tab)));
-$('#btn-back').onclick = () => { current = null; renderList(); };
+$('#btn-back').onclick = () => { current = null; noteLayer.clearLayers(); closeNoteForm(); renderList(); };
 
 function kpi(v, l) { return `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`; }
 
@@ -236,6 +254,7 @@ function renderOverview() {
   const wx30 = summarize(wx, addDays(today, -30), today);
   if (wx30.days) {
     const s = stressScore({ wx30, latest });
+    current.stress = s;
     $('#score-card').style.background = s.color;
     $('#score-card').innerHTML = `
       <div class="lab">Turgor stress score (drought + heat)</div>
@@ -309,9 +328,16 @@ function renderHistogram(scene) {
   const key = layerName === 'RGB' ? 'NDVI' : layerName;
   const h = scene.hist?.[key];
   if (!h) { $('#zones-text').textContent = ''; return; }
-  const [counts, edges] = h;
+  const [rawC, edges] = h;
+  let lo = rawC.findIndex((c) => c > 0), hi = rawC.length - 1 - [...rawC].reverse().findIndex((c) => c > 0);
+  if (lo < 0) return;
+  const k = Math.max(1, Math.ceil((hi - lo + 1) / 25));
+  const counts = [], mids = [];
+  for (let i = lo; i <= hi; i += k) {
+    counts.push(rawC.slice(i, Math.min(i + k, hi + 1)).reduce((a, b) => a + b, 0));
+    mids.push((edges[i] + edges[Math.min(i + k, hi + 1)]) / 2);
+  }
   const total = counts.reduce((a, b) => a + b, 0);
-  const mids = counts.map((_, i) => (edges[i] + edges[i + 1]) / 2);
   charts.hist = new Chart($('#chart-hist'), {
     type: 'bar',
     data: { labels: mids.map((m) => m.toFixed(2)), datasets: [{ label: `% of field (${key})`, data: counts.map((c) => (100 * c) / total), backgroundColor: '#2f7d4a' }] },
@@ -348,12 +374,53 @@ function renderWeather() {
 }
 
 async function renderNitrogen() {
+  const { field } = current;
+  $('#soy-sample').hidden = field.crop !== 'soybean';
+  $('#corn-soil').hidden = field.crop !== 'corn';
+  if (field.crop === 'soybean') return renderSoybeanN();
+  $('#n-credit').innerHTML = 'Model: <a href="https://github.com/Ciampitti-Lab/HackIL" target="_blank" rel="noopener">N Scout (Ciampitti Lab, HackIL 2026)</a> — logistic regression trained on 2016 US Midwest corn N‑rate trials (PRNT). Ground truth: Nitrogen Nutrition Index &lt; 1.';
+  return renderCornN();
+}
+
+async function renderSoybeanN() {
   const { field, scenes, wx } = current;
   const box = $('#n-result');
-  if (field.crop !== 'corn') {
-    box.innerHTML = `<div class="warn">The nitrogen model is trained for <b>corn</b>. Soybean fixes most of its own N, so for soybean fields use the NDRE trend in Overview to spot chlorophyll problems (often nodulation, K or S issues). Change the crop to corn to run the model.</div>`;
-    return;
+  const form = $('#form-sample');
+  form.biomass.value = field.sample?.biomass ?? '';
+  form.nPct.value = field.sample?.nPct ?? '';
+  $('#n-credit').innerHTML = 'Literature‑calibrated: soybean critical N dilution curve (non‑nodulating genotypes, 2025; Divito et al. 2016), red‑edge chlorophyll index (Clevers &amp; Gitelson 2013) vs. an in‑field reference, BNF sensitivity to drought, waterlogging and heat (Santachiara et al. 2019), and N‑response evidence (Salvagiotti et al. 2008; Mourtzinis et al. 2018). See README for references.';
+  const r = assessSoybean({ planting: field.planting, scenes, wx, sample: field.sample || {} });
+  current.soy = r;
+  const S = { ok: ['ok', 'N supply / nodulation looks fine', '#2f7d4a'], watch: ['', 'Watch — some signals of N/BNF stress', '#c98a12'], scout: ['def', 'Scout nodules now', '#c0392b'], nodata: ['', 'Not enough canopy imagery yet', '#66736a'] }[r.status];
+  let ml = '';
+  const model = await loadSoyModel();
+  if (model && r.latest) {
+    const m = scoreSoy(model, r.latest, r.dap);
+    ml = `<div class="hint" style="margin-top:6px"><b>Fine‑tuned soybean model</b> (${model.n_train} samples, CV AUC ${model.cv_auc?.toFixed(2) ?? '—'}): ${Math.round(m.p * 100)}% probability NNI &lt; 1.</div>`;
   }
+  const c = r.latest?.CIre;
+  box.innerHTML = `
+    <div class="n-card ${S[0]}">
+      <div>Soybean N & nodule (BNF) status · day ${r.dap} · ${r.phase.label}</div>
+      <div class="prob" style="color:${S[2]}">${S[1]}</div>
+      ${c ? `<table>
+        <tr><td>Latest canopy image</td><td>${r.latest.date}</td></tr>
+        <tr><td>Canopy chlorophyll CIre (mean / field reference)</td><td>${c.mean.toFixed(2)} / ${c.ref.toFixed(2)}</td></tr>
+        <tr><td>Sufficiency index (NDRE‑equivalent, mean ÷ reference)</td><td>${c.si.toFixed(2)}</td></tr>
+        <tr><td>Canopy area with SI &lt; 0.90</td><td>${Math.round(c.below90 * 100)}%</td></tr>
+        ${r.trend ? `<tr><td>Chlorophyll change ${r.trend.from} → ${r.trend.to}</td><td>${r.trend.dCI >= 0 ? '+' : ''}${Math.round(r.trend.dCI * 100)}%</td></tr>` : ''}
+        ${r.sample ? `<tr><td>Plant sample NNI</td><td>${r.sample.nni.toFixed(2)}</td></tr>` : ''}
+      </table>` : `<p class="hint">Needs a cloud‑free image with closed canopy (NDVI &gt; 0.6). ${r.nCanopyScenes} so far.</p>`}
+      ${ml}
+    </div>
+    <h3>Why</h3><ul class="hint">${r.findings.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+    ${r.status !== 'ok' ? `<h3>What to do</h3><ol class="hint">${ACTIONS.map((a) => `<li>${esc(a)}</li>`).join('')}</ol>` : ''}
+    <div class="warn">Rule‑based and literature‑calibrated, not yet trained on soybean field data. Satellite chlorophyll cannot tell N from S or K deficiency — confirm in the field. Add a plant sample above for an NNI diagnosis.</div>`;
+}
+
+async function renderCornN() {
+  const { field, scenes, wx } = current;
+  const box = $('#n-result');
   const v6 = addDays(field.planting, STAGE_OFFSETS.V6);
   if (today < v6) {
     box.innerHTML = `<div class="warn">Too early: the first assessment is at ~V6 (${v6}, 30 days after planting).</div>`;
@@ -383,6 +450,13 @@ async function renderNitrogen() {
   }
 }
 
+$('#form-sample').onsubmit = (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  current.field.sample = { biomass: fd.get('biomass') === '' ? null : +fd.get('biomass'), nPct: fd.get('nPct') === '' ? null : +fd.get('nPct') };
+  saveFields();
+  renderNitrogen();
+};
 $('#form-soil').onsubmit = (e) => {
   e.preventDefault();
   const soil = {};
@@ -395,7 +469,8 @@ $('#form-soil').onsubmit = (e) => {
 $('#btn-delete').onclick = () => {
   if (!current || !confirm(`Delete "${current.field.name}"?`)) return;
   fields = fields.filter((f) => f.id !== current.field.id);
-  store.del(`tf_stats_${current.field.id}`);
+  deleteNotesFor(current.field.id).catch(() => {});
+  store.del(`tf_stats_${current.field.id}`); store.del(`tf_stats_v2_${current.field.id}`);
   saveFields();
   current = null;
   renderList();
@@ -408,5 +483,201 @@ $('#btn-export').onclick = () => {
   a.download = `${f.name.replace(/[^\w\- ]+/g, '').trim() || 'field'}.geojson`;
   a.click();
 };
+
+
+// ---------- alerts ----------
+function computeAlerts() {
+  const { field, scenes } = current;
+  const alerts = [];
+  const clear = scenes.filter((s) => s.clear && s.NDVI != null);
+  const [a, b] = clear.slice(-2);
+  if (a && b && (new Date(b.date) - new Date(a.date)) / 864e5 <= 25 && a.NDVI - b.NDVI >= 0.08 && a.NDVI > 0.4) {
+    alerts.push(`Vigor dropped: field NDVI fell from ${fmt(a.NDVI)} to ${fmt(b.NDVI)} between ${a.date} and ${b.date}.`);
+  }
+  if (current.stress && current.stress.score >= 50) alerts.push(`Drought/heat stress is ${current.stress.level.toLowerCase()} (${current.stress.score}/100) over the last 30 days.`);
+  if (current.soy && current.soy.status === 'scout') alerts.push('Soybean N / nodule signals: scout nodules now (see Nitrogen tab).');
+  field.alerts = alerts;
+  field.alertsAt = today;
+  saveFields();
+  renderAlerts(alerts);
+}
+function renderAlerts(alerts) {
+  $('#alerts').innerHTML = alerts.map((t) => `<div class="alert">${esc(t)}</div>`).join('');
+}
+
+// ---------- scouting ----------
+const noteLayer = L.layerGroup().addTo(map);
+let notePos = null, photoBlob = null;
+const SEV_COLORS = { 1: '#2f7d4a', 2: '#c98a12', 3: '#c0392b' };
+$('#form-note').category.innerHTML = CATEGORIES.map((c) => `<option>${esc(c)}</option>`).join('');
+
+async function renderScout() {
+  if (!current) return;
+  const { field } = current;
+  $('#nodule-box').hidden = field.crop !== 'soybean';
+  let notes = [];
+  try { notes = await notesFor(field.id); } catch (e) { console.warn('notes', e); }
+  if (current?.field.id !== field.id) return;
+  current.notes = notes;
+  $('#note-empty').hidden = notes.length > 0;
+  noteLayer.clearLayers();
+  for (const n of notes) {
+    if (n.lat == null) continue;
+    L.circleMarker([n.lat, n.lon], { radius: 7, color: '#fff', weight: 2, fillColor: SEV_COLORS[n.severity] || '#66736a', fillOpacity: 1 })
+      .bindPopup(`<b>${esc(n.category)}</b><br>${esc(n.createdAt.slice(0, 10))}<br>${esc(n.text || '')}`)
+      .addTo(noteLayer);
+  }
+  const urls = [];
+  $('#note-list').innerHTML = notes.map((n) => {
+    let img = '';
+    if (n.photo) { const u = URL.createObjectURL(n.photo); urls.push(u); img = `<img src="${u}" alt="">`; }
+    const nod = n.nodules && n.nodules.perPlant != null ? `<div class="meta">Nodules: ${esc(n.nodules.perPlant)}/plant${n.nodules.pinkPct != null ? `, ${esc(n.nodules.pinkPct)}% pink` : ''} — ${esc(noduleReading(n.nodules))}</div>` : '';
+    const smp = n.sample?.biomass && n.sample?.nPct ? `<div class="meta">Sample: ${esc(n.sample.biomass)} Mg/ha, ${esc(n.sample.nPct)}% N</div>` : '';
+    return `<li data-id="${esc(n.id)}">${img}<div><strong>${esc(n.category)}</strong> <span class="sev${esc(n.severity)}">· sev ${esc(n.severity)}</span>
+      <div class="meta">${esc(n.createdAt.slice(0, 16).replace('T', ' '))}${n.lat != null ? ` · ${n.lat.toFixed(5)}, ${n.lon.toFixed(5)}` : ''}</div>
+      ${n.text ? `<div>${esc(n.text)}</div>` : ''}${nod}${smp}</div><button class="ghost del" data-del="${esc(n.id)}">Delete</button></li>`;
+  }).join('');
+  $$('#note-list li').forEach((li) => {
+    li.onclick = (e) => {
+      if (e.target.dataset.del) return;
+      const n = notes.find((x) => x.id === li.dataset.id);
+      if (n?.lat != null) map.setView([n.lat, n.lon], Math.max(map.getZoom(), 16));
+    };
+  });
+  $$('#note-list [data-del]').forEach((b) => (b.onclick = async () => {
+    if (!confirm('Delete this note?')) return;
+    await deleteNote(b.dataset.del);
+    renderScout();
+  }));
+}
+
+function openNoteForm(pos, how) {
+  notePos = pos;
+  photoBlob = null;
+  const f = $('#form-note');
+  f.reset();
+  $('#note-preview').hidden = true;
+  $('#note-pos').textContent = `${how}: ${pos.lat.toFixed(6)}, ${pos.lon.toFixed(6)}${pos.acc ? ` (±${Math.round(pos.acc)} m)` : ''}`;
+  if (current.field.crop === 'soybean') f.category.value = 'Nodules / BNF';
+  f.hidden = false;
+  $('#note-hint').hidden = true;
+  f.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function closeNoteForm() {
+  $('#form-note').hidden = true;
+  $('#note-hint').hidden = true;
+  pickMode = false;
+  map.getContainer().style.cursor = '';
+}
+
+$('#btn-note-gps').onclick = async () => {
+  $('#btn-note-gps').disabled = true;
+  $('#note-hint').hidden = false;
+  $('#note-hint').textContent = 'Getting your GPS position…';
+  try {
+    const p = await currentPosition();
+    showMe(p);
+    openNoteForm(p, 'GPS position');
+  } catch (e) {
+    $('#note-hint').textContent = `${e.message}. Use "Note on map" instead.`;
+  } finally { $('#btn-note-gps').disabled = false; }
+};
+$('#btn-note-map').onclick = () => {
+  pickMode = true;
+  $('#note-hint').hidden = false;
+  $('#note-hint').textContent = 'Tap the map where the problem is.';
+  map.getContainer().style.cursor = 'crosshair';
+};
+map.on('click', (e) => {
+  if (!pickMode || !current) return;
+  pickMode = false;
+  map.getContainer().style.cursor = '';
+  openNoteForm({ lat: e.latlng.lat, lon: e.latlng.lng }, 'Map point');
+});
+$('#btn-note-cancel').onclick = closeNoteForm;
+$('#form-note').photo.onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    photoBlob = await compressPhoto(file);
+    const img = $('#note-preview');
+    img.src = URL.createObjectURL(photoBlob);
+    img.hidden = false;
+  } catch { photoBlob = file; }
+};
+$('#form-note').onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const num = (k) => (fd.get(k) === '' || fd.get(k) == null ? null : +fd.get(k));
+  const note = {
+    fieldId: current.field.id, createdAt: new Date().toISOString(), lat: notePos.lat, lon: notePos.lon, acc: notePos.acc ?? null,
+    category: fd.get('category'), severity: +fd.get('severity'), text: fd.get('text').trim(), photo: photoBlob,
+  };
+  if (current.field.crop === 'soybean' && num('perPlant') != null) {
+    note.nodules = { plants: num('plants'), perPlant: num('perPlant'), pinkPct: num('pinkPct'), waterlogged: fd.get('waterlogged') || null };
+  }
+  if (num('biomass') && num('nPct')) note.sample = { biomass: num('biomass'), nPct: num('nPct') };
+  await saveNote(note);
+  closeNoteForm();
+  renderScout();
+};
+
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  a.click();
+}
+const safeName = (s) => s.replace(/[^\w\- ]+/g, '').trim() || 'field';
+$('#btn-notes-geojson').onclick = () => {
+  if (!current?.notes?.length) return alert('No notes to export yet.');
+  download(`${safeName(current.field.name)} notes.geojson`, JSON.stringify(notesToGeoJSON(current.field, current.notes), null, 1), 'application/geo+json');
+};
+$('#btn-notes-csv').onclick = () => {
+  const csv = notesToTrainingCSV(current.field, current.notes || []);
+  if (csv.split('\n').length < 2) return alert('No notes with a plant sample (biomass and %N) yet.');
+  download(`${safeName(current.field.name)} samples.csv`, csv, 'text/csv');
+};
+
+// ---------- live location ----------
+let meMarker = null, watchId = null;
+function showMe(p) {
+  const ll = [p.lat, p.lon];
+  if (!meMarker) meMarker = L.marker(ll, { icon: L.divIcon({ className: '', html: '<div class="me-dot"></div>', iconSize: [20, 20] }), interactive: false }).addTo(map);
+  else meMarker.setLatLng(ll);
+}
+const Locate = L.Control.extend({
+  options: { position: 'topleft' },
+  onAdd() {
+    const b = L.DomUtil.create('div', 'leaflet-bar locate-btn');
+    b.title = 'Show my location';
+    b.innerHTML = '&#9678;';
+    L.DomEvent.on(b, 'click', (e) => {
+      L.DomEvent.stop(e);
+      if (!navigator.geolocation) return alert('GPS not available in this browser.');
+      if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; meMarker?.remove(); meMarker = null; return; }
+      let first = true;
+      watchId = navigator.geolocation.watchPosition((pos) => {
+        const p = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        showMe(p);
+        if (first) { map.setView([p.lat, p.lon], Math.max(map.getZoom(), 16)); first = false; }
+      }, (err) => { alert('Location: ' + err.message); watchId = null; }, { enableHighAccuracy: true });
+    });
+    return b;
+  },
+});
+new Locate().addTo(map);
+
+// ---------- installable app / offline ----------
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; $('#btn-install').hidden = false; });
+$('#btn-install').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('#btn-install').hidden = true; };
+const updateOnline = () => { $('#offline-banner').hidden = navigator.onLine; };
+window.addEventListener('online', updateOnline);
+window.addEventListener('offline', updateOnline);
+updateOnline();
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js').catch((e) => console.warn('service worker', e));
+}
 
 renderList();

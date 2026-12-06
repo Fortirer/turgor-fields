@@ -18,6 +18,10 @@ export const LAYERS = {
 const CLOUD_EXPR = 'where((SCL==3)|(SCL==8)|(SCL==9)|(SCL==10),1,0)';
 const NODATA_EXPR = 'where(SCL==0,1,0)';
 const BANDS = { blue: 'B02', green: 'B03', red: 'B04', rededge: 'B05', nir: 'B08' };
+// Red-edge chlorophyll index (Gitelson; Clevers & Gitelson 2013) on canopy pixels only
+// (NDVI > 0.6), scaled /10 so it shares the [-1, 1] histogram range; -2 = masked out.
+const CIRE_EXPR = (o) => `where((B08-B04)/(B08+B04-${2 * o})>0.6,((B08-${o})/(B05-${o})-1)/10,-2)`;
+export const HIST = { bins: 100, min: -1, max: 1 };
 
 function feature(geometry) {
   return { type: 'Feature', properties: {}, geometry };
@@ -79,6 +83,7 @@ export async function sceneStats(scene, geometry) {
     NDMI: LAYERS.NDMI.expr(o),
     cloud: CLOUD_EXPR,
     nodata: NODATA_EXPR,
+    cire10: CIRE_EXPR(o),
   };
   for (const [k, b] of Object.entries(BANDS)) exprs[k] = `(${b}-${o})/10000`;
   const keys = Object.keys(exprs);
@@ -88,6 +93,8 @@ export async function sceneStats(scene, geometry) {
     expression: keys.map((k) => exprs[k]).join(';'),
     asset_as_band: 'true',
     max_size: '512',
+    histogram_bins: String(HIST.bins),
+    histogram_range: `${HIST.min},${HIST.max}`,
   });
   const d = await (await postJSON(`${DATA}/item/statistics?${qs}`, feature(geometry))).json();
   const stats = (d.properties || d).statistics || d;
@@ -96,8 +103,10 @@ export async function sceneStats(scene, geometry) {
   keys.forEach((k, i) => {
     const s = stats[exprs[k]] || vals[i];
     out[k] = s ? s.mean : null;
-    if (s && ['NDVI', 'NDRE', 'NDMI'].includes(k)) out.hist[k] = s.histogram;
+    if (s && ['NDVI', 'NDRE', 'NDMI', 'cire10'].includes(k)) out.hist[k] = s.histogram;
   });
+  out.CIre = cireSummary(out.hist.cire10);
+  delete out.cire10;
   out.clear = out.cloud != null && out.cloud < 0.1 && (out.nodata ?? 0) < 0.2 && out.NDVI != null;
   return out;
 }
@@ -135,4 +144,25 @@ export async function fieldImage(scene, geometry, layer = 'NDVI') {
   }
   const r = await postJSON(`${DATA}/item/feature.png?${qs}`, feature(geometry));
   return URL.createObjectURL(await r.blob());
+}
+
+/** Canopy red-edge chlorophyll index summary from the masked histogram:
+ *  field mean, in-field reference (95th percentile = "virtual reference strip")
+ *  and the share of canopy area with a sufficiency index < 0.90.
+ *  The 0.90 threshold (Holland & Schepers 2013) was derived for NDRE-type indices,
+ *  so SI is computed on the NDRE-equivalent scale: NDRE = CI / (CI + 2). */
+const ndreEq = (ci) => ci / (ci + 2);
+export function cireSummary(h) {
+  if (!h) return null;
+  const [counts, edges] = h;
+  const bins = counts.map((c, i) => ({ c, v: ((edges[i] + edges[i + 1]) / 2) * 10 })).filter((b) => b.v > 0 && b.c > 0);
+  const n = bins.reduce((a, b) => a + b.c, 0);
+  if (n < 20) return null;
+  const pct = (q) => { let acc = 0; for (const b of bins) { acc += b.c; if (acc >= q * n) return b.v; } return bins[bins.length - 1].v; };
+  const mean = bins.reduce((a, b) => a + b.c * b.v, 0) / n;
+  const ref = pct(0.95);
+  const t = 0.9 * ndreEq(ref);
+  const ciCut = (2 * t) / (1 - t); // CI value whose NDRE-equivalent is 90% of the reference
+  const below = bins.filter((b) => b.v < ciCut).reduce((a, b) => a + b.c, 0) / n;
+  return { mean, p50: pct(0.5), ref, si: ndreEq(mean) / ndreEq(ref), below90: below, ciCut, pixels: n };
 }
